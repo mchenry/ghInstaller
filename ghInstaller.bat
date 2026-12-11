@@ -21,5 +21,6 @@ if not defined PY (
     exit /b 1
 )
 
-%PY% ghinstaller.py %*
-if errorlevel 1 pause
+rem Run and exit on ONE line: cmd parses a whole line before running it, so this
+rem stays safe even if ghInstaller updates this .bat file while it is running.
+(%PY% ghinstaller.py %* || pause) & exit /b

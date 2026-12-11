@@ -9,12 +9,13 @@ Needs only Python 3.8+ with tkinter (included in the python.org installers).
 """
 import json
 import queue
+import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, font, messagebox, ttk
+from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 import ghcore
 
@@ -23,6 +24,13 @@ CONFIG = HERE / "ghinstaller.json"
 DEFAULT_APPS = HERE / "Applications"
 MAX_RECENT = 15
 AUTO_CHECK_SECONDS = 30 * 60      # check GitHub on startup at most this often
+
+# The GitHub repo ghInstaller itself is published from, used for self-update.
+# Fill this in before publishing (e.g. "your-org/ghInstaller"); users can also
+# set it from the app, which saves it as "self_repo" in ghinstaller.json.
+SELF_REPO = ""
+SELF_KEY = "__self__"             # key for ghInstaller's own row and check results
+SELF_IID = "self"
 
 MODE_LABELS = {"default": "default branch", "release": "latest release"}
 
@@ -71,7 +79,7 @@ class App:
         self.refresh()
         root.after(100, self._poll)
         stale = time.time() - self.cfg.get("last_check", 0) > AUTO_CHECK_SECONDS
-        if self.cfg["repos"] and stale:
+        if (self.cfg["repos"] or self._self_entry()) and stale:
             root.after(400, self.on_check)
 
     # ================= layout =================
@@ -182,11 +190,20 @@ class App:
     def _tracked(self):
         return {r["repo"].lower(): r for r in self.cfg["repos"]}
 
+    def _self_entry(self):
+        """ghInstaller's own source as a tracked entry, or None if not set."""
+        repo = self.cfg.get("self_repo") or SELF_REPO
+        if not repo:
+            return None
+        return {"repo": repo, "mode": self.cfg.get("self_mode", "default"), "ref": None}
+
     def _scan(self):
         """Installed apps by repo key, plus folders not made by ghInstaller.
         Installed apps that aren't in the list yet are added to it."""
         installed, unmanaged = {}, []
         for path, meta in ghcore.installed_apps(self.apps_dir):
+            if path.resolve() == HERE:
+                continue        # ghInstaller itself has its own row
             if meta and meta.get("repo"):
                 installed[meta["repo"].lower()] = (path, meta)
             else:
@@ -211,6 +228,8 @@ class App:
         if latest and latest.get("error"):
             return ("⚠ Couldn't check" if meta else "⚠ Problem"), "problem"
         if not meta:
+            if key == SELF_KEY:   # e.g. first run after downloading the zip by hand
+                return ("Version unknown" if latest else "Not checked yet"), "idle"
             return "Not installed", "idle"
         outdated = ghcore.is_outdated(meta, latest, entry["mode"], entry.get("ref"))
         if outdated:
@@ -225,6 +244,25 @@ class App:
         self.rows = {}
         installed, unmanaged = self._scan()
         updates = 0
+
+        # ghInstaller's own row, pinned at the top
+        entry = self._self_entry()
+        meta = ghcore.read_meta(HERE)
+        have = short_version(meta.get("ref"), meta.get("sha"), meta.get("date")) if meta else "unknown"
+        if entry:
+            latest = self.cfg["latest"].get(SELF_KEY) or {}
+            remote = "?" if latest.get("error") else short_version(
+                latest.get("ref"), latest.get("sha"), latest.get("date"))
+            status, tag = self._status(entry, meta, SELF_KEY)
+            tracking = f"{entry['repo']} ({MODE_LABELS.get(entry['mode'], entry['mode'])})"
+        else:
+            remote, status, tag, tracking = "", "Source not set", "idle", "not set"
+        self.tree.insert("", "end", iid=SELF_IID, text="ghInstaller (this app)",
+                         values=(tracking, have, remote, status), tags=(tag,) if tag else ())
+        self.rows[SELF_IID] = {"key": SELF_KEY, "entry": entry, "path": HERE, "meta": meta,
+                               "self": True}
+        self._self_update = tag == "update"
+
         for entry in sorted(self.cfg["repos"], key=lambda r: r["repo"].lower()):
             key = entry["repo"].lower()
             path, meta = installed.get(key, (None, None))
@@ -268,13 +306,18 @@ class App:
             return "normal" if ok and not busy else "disabled"
         installed = bool(row and row["path"])
         managed = bool(row and row["entry"])
-        self.primary_btn.configure(text="Update" if installed and managed else "Install",
-                                   state=state(managed))
-        self.launch_btn.configure(state=state(installed))
+        is_self = bool(row and row.get("self"))
+        if is_self:
+            self.primary_btn.configure(text="Update ghInstaller" if managed else "Set source…",
+                                       state=state(True))
+        else:
+            self.primary_btn.configure(text="Update" if installed and managed else "Install",
+                                       state=state(managed))
+        self.launch_btn.configure(state=state(installed and not is_self))
         self.folder_btn.configure(state=state(installed))
-        self.clean_btn.configure(state=state(installed and managed))
-        self.remove_btn.configure(state=state(row is not None))
-        self.check_btn.configure(state=state(bool(self.cfg["repos"])))
+        self.clean_btn.configure(state=state(installed and managed and not is_self))
+        self.remove_btn.configure(state=state(row is not None and not is_self))
+        self.check_btn.configure(state=state(bool(self.cfg["repos"] or self._self_entry())))
         self.update_all_btn.configure(state=state(getattr(self, "_updates", 0) > 0))
         for b in (self.add_btn, self.add_install_btn):
             b.configure(state=state(True))
@@ -335,17 +378,22 @@ class App:
             how = "update" if (self.apps_dir / repo).exists() else "fresh"
             self._start_install([(entry, how)])
         else:
-            self._start_check([entry])
+            self._start_check([(key, entry)])
 
     def on_primary(self):
         row = self._row()
-        if not row or not row["entry"] or self.busy:
+        if not row or self.busy:
+            return
+        if row.get("self"):
+            self._update_self(row)
+            return
+        if not row["entry"]:
             return
         self._start_install([(row["entry"], "update" if row["path"] else "fresh")])
 
     def on_clean(self):
         row = self._row()
-        if not row or not row["entry"] or not row["path"] or self.busy:
+        if not row or row.get("self") or not row["entry"] or not row["path"] or self.busy:
             return
         if messagebox.askyesno("Clean reinstall",
                                f"Delete everything in '{row['path'].name}', including files you "
@@ -366,12 +414,76 @@ class App:
             self._start_install(jobs)
 
     def on_check(self):
-        if not self.busy and self.cfg["repos"]:
-            self._start_check(list(self.cfg["repos"]))
+        if self.busy:
+            return
+        items = [(r["repo"].lower(), r) for r in self.cfg["repos"]]
+        if self._self_entry():
+            items.insert(0, (SELF_KEY, self._self_entry()))
+        if items:
+            self._start_check(items)
+
+    # ----- ghInstaller itself -----
+
+    def on_set_self_source(self):
+        current = self.cfg.get("self_repo") or SELF_REPO
+        text = simpledialog.askstring(
+            "ghInstaller source",
+            "Which GitHub repository is ghInstaller published from?\n"
+            "(owner/repo or a github.com link)", initialvalue=current, parent=self.root)
+        if not text:
+            return
+        try:
+            owner, repo, _ref = ghcore.parse_repo(text)
+        except ghcore.InstallError as e:
+            messagebox.showerror("ghInstaller", str(e))
+            return
+        self.cfg["self_repo"] = f"{owner}/{repo}"
+        self.cfg["latest"].pop(SELF_KEY, None)
+        save_config(self.cfg)
+        self.refresh()
+        self._start_check([(SELF_KEY, self._self_entry())])
+
+    def _update_self(self, row):
+        entry = row["entry"]
+        if not entry:
+            self.on_set_self_source()
+            return
+        if not messagebox.askyesno(
+                "Update ghInstaller",
+                f"Download the latest ghInstaller from {entry['repo']} and update this copy?\n\n"
+                "Your repository list, settings and Applications folder are kept."):
+            return
+        self._begin(cancellable=True)
+
+        def work():
+            owner, repo = entry["repo"].split("/", 1)
+            try:
+                ghcore.install(owner, repo, None, mode=entry["mode"], how="update", target=HERE,
+                               progress=lambda d, t: self.events.put(("progress", "", d, t)),
+                               status=lambda m: self.events.put(("status", m)),
+                               cancel=self.cancel)
+                meta = ghcore.read_meta(HERE) or {}
+                self.events.put(("latest", SELF_KEY, {"ref": meta.get("ref"),
+                                                      "sha": meta.get("sha"),
+                                                      "date": meta.get("date")}))
+                self.events.put(("self_updated",))
+            except ghcore.Cancelled:
+                self.events.put(("installed", [], [], True))
+            except ghcore.InstallError as e:
+                self.events.put(("installed", [], [f"ghInstaller: {e}"], False))
+            except Exception as e:
+                self.events.put(("installed", [], [f"ghInstaller: {type(e).__name__}: {e}"], False))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _restart(self):
+        save_config(self.cfg)
+        subprocess.Popen([sys.executable, str(HERE / "ghinstaller.py")], cwd=str(HERE))
+        self.root.destroy()
 
     def on_remove(self):
         row = self._row()
-        if not row or self.busy:
+        if not row or row.get("self") or self.busy:
             return
         name = row["entry"]["repo"] if row["entry"] else row["path"].name
         if row["path"]:
@@ -397,6 +509,10 @@ class App:
 
     def on_launch(self):
         row = self._row()
+        if row and row.get("self"):
+            if not self.busy:
+                self.on_set_self_source()   # double-click ghInstaller's row to change its source
+            return
         if not row or not row["path"]:
             return
         path = row["path"]
@@ -449,22 +565,24 @@ class App:
         self.progress.start(12)
         self._selection_changed()
 
-    def _start_check(self, entries):
-        self.checking = {e["repo"].lower() for e in entries}
+    def _start_check(self, items):
+        """items: [(key, entry)] — key is the repo key, or SELF_KEY for ghInstaller."""
+        self.checking = {key for key, _ in items}
         self.refresh()
         self._begin(cancellable=False)
         self.status_var.set("Checking GitHub for new versions…")
         installed, _ = self._scan()
         jobs = []
-        for e in entries:
-            meta = installed.get(e["repo"].lower(), (None, None))[1]
+        for key, e in items:
+            meta = (ghcore.read_meta(HERE) if key == SELF_KEY
+                    else installed.get(key, (None, None))[1])
             branch = meta.get("ref") if (meta and e["mode"] == "default"
                                          and meta.get("mode", "default") == "default") else None
-            jobs.append((e, branch))
+            jobs.append((key, e, branch))
         token = ghcore.get_token()
 
         def work():
-            for entry, branch in jobs:
+            for key, entry, branch in jobs:
                 owner, repo = entry["repo"].split("/", 1)
                 try:
                     latest = ghcore.latest_version(owner, repo, entry["mode"], entry.get("ref"),
@@ -473,7 +591,7 @@ class App:
                     latest = {"error": str(e)}
                 except Exception as e:
                     latest = {"error": f"{type(e).__name__}: {e}"}
-                self.events.put(("latest", entry["repo"].lower(), latest))
+                self.events.put(("latest", key, latest))
                 if "rate limit" in latest.get("error", ""):
                     break           # every further call would fail the same way
             self.events.put(("checked", None))
@@ -542,9 +660,20 @@ class App:
                     self._end()
                     errors = sum(1 for v in self.cfg["latest"].values() if v.get("error"))
                     note = f" ({errors} couldn't be checked)" if errors else ""
-                    self.status_var.set(
-                        f"{self._updates} update(s) available{note}." if self._updates
-                        else f"Everything is up to date{note}.")
+                    msg = (f"{self._updates} update(s) available{note}." if self._updates
+                           else f"Your apps are up to date{note}.")
+                    if self._self_update:
+                        msg = "A new version of ghInstaller is available. " + msg
+                    self.status_var.set(msg)
+                elif kind == "self_updated":
+                    save_config(self.cfg)
+                    self._end()
+                    self.status_var.set("ghInstaller was updated.")
+                    if messagebox.askyesno("ghInstaller updated",
+                                           "ghInstaller was updated. Restart it now to use "
+                                           "the new version?"):
+                        self._restart()
+                        return
                 elif kind == "installed":
                     done, failed, cancelled = ev[1], ev[2], ev[3]
                     save_config(self.cfg)

@@ -6,6 +6,7 @@ to pip install. The UI lives in ghinstaller.py.
 Set GITHUB_TOKEN (or GH_TOKEN) to install private repos or to avoid GitHub's
 anonymous rate limit (60 API calls per hour).
 """
+import filecmp
 import json
 import os
 import re
@@ -225,9 +226,27 @@ def read_meta(app_dir):
         return None
 
 
+def merge_copy(src, dst):
+    """Copy the tree src over dst, writing only files whose content changed.
+    Files in dst that aren't in src are left alone. Returns the number written."""
+    src, dst = Path(src), Path(dst)
+    written = 0
+    for path in src.rglob("*"):
+        out = dst / path.relative_to(src)
+        if path.is_dir():
+            out.mkdir(parents=True, exist_ok=True)
+            continue
+        if out.is_file() and filecmp.cmp(path, out, shallow=False):
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, out)
+        written += 1
+    return written
+
+
 def install(owner, repo, apps_dir, mode="default", ref=None, how="fresh",
-            progress=None, status=None, cancel=None):
-    """Install owner/repo into apps_dir/<repo>.
+            progress=None, status=None, cancel=None, target=None):
+    """Install owner/repo into apps_dir/<repo> (or into `target` if given).
 
     how: 'fresh' (folder must not exist), 'update' (overwrite the app's files,
     keep anything else in the folder, e.g. downloaded models or a .venv) or
@@ -235,9 +254,9 @@ def install(owner, repo, apps_dir, mode="default", ref=None, how="fresh",
     """
     token = get_token()
     say = status or (lambda _msg: None)
-    apps_dir = Path(apps_dir)
-    apps_dir.mkdir(parents=True, exist_ok=True)
-    target = apps_dir / repo
+    target = Path(target) if target else Path(apps_dir) / repo
+    work_root = target.parent
+    work_root.mkdir(parents=True, exist_ok=True)
 
     if target.exists():
         meta = read_meta(target)
@@ -250,7 +269,7 @@ def install(owner, repo, apps_dir, mode="default", ref=None, how="fresh",
     say(f"Looking up {owner}/{repo} on GitHub…")
     src = resolve(owner, repo, mode, ref, token)
 
-    work = Path(tempfile.mkdtemp(prefix=".ghinstaller-", dir=apps_dir))
+    work = Path(tempfile.mkdtemp(prefix=".ghinstaller-", dir=work_root))
     try:
         say(f"Downloading {owner}/{repo} @ {src['ref']}…")
         zip_path = work / "download.zip"
@@ -273,7 +292,7 @@ def install(owner, repo, apps_dir, mode="default", ref=None, how="fresh",
         if not target.exists():
             staged.rename(target)
         elif how == "update":
-            shutil.copytree(staged, target, dirs_exist_ok=True)
+            merge_copy(staged, target)
         else:   # clean: swap folders so a failure can be rolled back
             old = work / "previous"
             target.rename(old)

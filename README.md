@@ -70,6 +70,24 @@ version, commit, date). The list, last check results and settings are saved in
 The Applications folder defaults to `Applications/` next to `ghinstaller.py`;
 use **Change…** to pick another location.
 
+## Updating ghInstaller itself
+
+The top row, **ghInstaller (this app)**, works like any other: it is checked for
+updates along with your apps and shows ⬆ when a newer version is on GitHub.
+Select it and click **Update ghInstaller**. The new version is written over
+the program's own folder, but only files that changed; your repository list,
+settings and Applications folder are kept. You're then offered a restart.
+
+ghInstaller needs to know which repository it's published from:
+
+- **Publishers:** set `SELF_REPO = "owner/ghInstaller"` near the top of
+  `ghinstaller.py` before publishing, so every copy knows its source.
+- **Users:** if it isn't set, select the row and click **Set source…**.
+  Double-click the row to change it later.
+
+A copy downloaded by hand shows "Version unknown" until its first
+self-update, since a GitHub zip doesn't record which commit it came from.
+
 ## Private repositories and rate limits
 
 Without a token, ghInstaller can install public repos and is limited by GitHub
