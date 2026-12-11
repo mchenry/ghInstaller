@@ -1,0 +1,101 @@
+# ghInstaller
+
+A small desktop app for installing other apps straight from GitHub. Type a
+repository, click **Install**, and it downloads the repo as a zip and unpacks it
+into a local **Applications** folder, ready to launch.
+
+It needs only Python (3.8+ with tkinter, which the python.org installers
+include). There is nothing to `pip install`.
+
+## Getting started
+
+1. On GitHub, click **Code → Download ZIP** for this repository and unzip it.
+2. Start it:
+   - **Windows:** double-click `ghInstaller.bat`.
+   - **macOS/Linux:** double-click `ghInstaller.command`, or run
+     `python3 ghinstaller.py`.
+
+Windows may show a SmartScreen warning the first time, because the file came
+from the internet. Choose **More info → Run anyway** if you trust the source.
+
+On macOS, Gatekeeper may block the first double-click of `ghInstaller.command`.
+Right-click it and choose **Open**, or allow it under System Settings → Privacy
+& Security. If it says it lacks permission to run, use
+`chmod +x ghInstaller.command` or start it with `python3 ghinstaller.py`.
+The launcher works with python.org's Python or Apple's built-in
+`/usr/bin/python3`; Homebrew's Python needs `brew install python-tk` first.
+
+## Using it
+
+**Adding repositories.** Type `owner/repo`, `owner/repo@v1.2`, or any
+github.com link (a `/tree/<branch>` link tracks that branch), choose what to
+track, and click **Add** (just list it) or **Add & install**. Track options:
+
+- **Default branch:** follow the latest commit on the repo's main branch.
+- **Latest release:** follow published releases only (more stable).
+- **Branch, tag or commit:** follow a specific branch, or pin a tag/commit.
+
+Adding a repo that's already listed changes what it tracks. Apps already in the
+Applications folder are added to the list automatically.
+
+**The list** shows, for every repository, what it tracks, the version you have
+installed, the newest version on GitHub, and a status:
+
+| Status | Meaning |
+|---|---|
+| ⬆ Update available | GitHub has a newer commit (or release) than the one installed |
+| ✓ Up to date | You have the newest version |
+| Not installed | Listed but not downloaded yet |
+| ⚠ Couldn't check | GitHub couldn't be reached, or the repo/branch/release wasn't found; select the row to see why |
+
+ghInstaller checks GitHub when it starts (at most every 30 minutes) and when you
+click **Check for updates**. Each check uses one GitHub API call per repo.
+
+**Buttons** (for the selected repository):
+
+| Button | What it does |
+|---|---|
+| Install / Update | Downloads the tracked version. Update overwrites the app's files but **keeps anything you added** (downloaded models, settings, `.venv`). Files deleted upstream stay until a clean reinstall |
+| Launch (or double-click) | Runs the app's start script in a new window: `<AppName>.bat`, then `start`, `run` or `launch` (`.command`/`.sh` on macOS/Linux) |
+| Open folder | Opens the app's folder |
+| Clean reinstall | Deletes the folder and installs from scratch |
+| Remove… | Takes the repo off the list and deletes its folder |
+| Check for updates | Checks every listed repo on GitHub |
+| Update all (n) | Updates every app that has an update available |
+
+Each app folder gets a `.ghinstaller.json` recording where it came from (repo,
+version, commit, date). The list, last check results and settings are saved in
+`ghinstaller.json` next to the program.
+
+The Applications folder defaults to `Applications/` next to `ghinstaller.py`;
+use **Change…** to pick another location.
+
+## Private repositories and rate limits
+
+Without a token, ghInstaller can install public repos and is limited by GitHub
+to 60 API requests an hour (an install uses 2–3, an update check 1 per repo). To install private repos or
+lift the limit, create a fine-grained personal access token on GitHub with
+read-only **Contents** access, and set it as an environment variable before
+starting ghInstaller:
+
+```bat
+setx GITHUB_TOKEN "your-token"
+```
+
+(Open a new window afterwards.) `GH_TOKEN` also works. The token is never
+written to disk by ghInstaller.
+
+## Safety
+
+ghInstaller downloads code and can run its start script. Only install and
+launch software from sources you trust; it asks for confirmation before
+launching anything. Zip entries that would unpack outside the app's folder are
+refused.
+
+## Files
+
+| File | Role |
+|---|---|
+| `ghinstaller.py` | The tkinter window |
+| `ghcore.py` | GitHub lookup, download, safe unzip, install/update/remove, launching (no UI; usable from other scripts) |
+| `ghInstaller.bat` / `ghInstaller.command` | Launchers that find a suitable Python |

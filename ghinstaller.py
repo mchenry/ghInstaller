@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""ghInstaller — install and update apps from GitHub repositories.
+
+Keeps a list of repositories, shows which have a newer version on GitHub, and
+downloads them as zips into a local Applications folder.
+
+Run:  python ghinstaller.py   (or double-click ghInstaller.bat / ghInstaller.command)
+Needs only Python 3.8+ with tkinter (included in the python.org installers).
+"""
+import json
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, font, messagebox, ttk
+
+import ghcore
+
+HERE = Path(__file__).resolve().parent
+CONFIG = HERE / "ghinstaller.json"
+DEFAULT_APPS = HERE / "Applications"
+MAX_RECENT = 15
+AUTO_CHECK_SECONDS = 30 * 60      # check GitHub on startup at most this often
+
+MODE_LABELS = {"default": "default branch", "release": "latest release"}
+
+
+def load_config():
+    try:
+        cfg = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        cfg = {}
+    cfg.setdefault("repos", [])       # [{repo, mode, ref}]
+    cfg.setdefault("latest", {})      # repo key -> {ref, sha, date} or {error}
+    cfg.setdefault("recent", [])
+    return cfg
+
+
+def save_config(cfg):
+    try:
+        CONFIG.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except OSError:
+        pass   # read-only folder: just don't remember settings
+
+
+def short_version(ref, sha=None, date=None):
+    text = ref or ""
+    if sha:
+        text += f" @ {sha[:7]}"
+    if date:
+        text += f" ({date})"
+    return text
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self.apps_dir = Path(self.cfg.get("apps_dir") or DEFAULT_APPS)
+        self.events = queue.Queue()      # worker thread -> UI thread
+        self.cancel = threading.Event()
+        self.busy = False
+        self.checking = set()            # repo keys being checked right now
+        self.rows = {}                   # tree iid -> row info
+
+        root.title("ghInstaller")
+        root.minsize(940, 540)
+        self._build()
+        self.refresh()
+        root.after(100, self._poll)
+        stale = time.time() - self.cfg.get("last_check", 0) > AUTO_CHECK_SECONDS
+        if self.cfg["repos"] and stale:
+            root.after(400, self.on_check)
+
+    # ================= layout =================
+
+    def _build(self):
+        pad = {"padx": 8, "pady": 4}
+        outer = ttk.Frame(self.root, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        # --- add a repository ---
+        box = ttk.LabelFrame(outer, text="Add a repository", padding=8)
+        box.pack(fill="x")
+        box.columnconfigure(1, weight=1)
+        ttk.Label(box, text="Repository:").grid(row=0, column=0, sticky="w", **pad)
+        self.repo_var = tk.StringVar()
+        self.repo_entry = ttk.Combobox(box, textvariable=self.repo_var, values=self.cfg["recent"])
+        self.repo_entry.grid(row=0, column=1, sticky="ew", **pad)
+        self.repo_entry.bind("<Return>", lambda _e: self.on_add(install=True))
+        self.add_btn = ttk.Button(box, text="Add", command=lambda: self.on_add(install=False))
+        self.add_btn.grid(row=0, column=2, **pad)
+        self.add_install_btn = ttk.Button(box, text="Add & install",
+                                          command=lambda: self.on_add(install=True))
+        self.add_install_btn.grid(row=0, column=3, **pad)
+        ttk.Label(box, text="owner/repo or a github.com link, e.g. ggml-org/llama.cpp",
+                  foreground="gray").grid(row=1, column=1, columnspan=3, sticky="w", padx=8)
+
+        ttk.Label(box, text="Track:").grid(row=2, column=0, sticky="w", **pad)
+        self.mode_var = tk.StringVar(value="default")
+        modes = ttk.Frame(box)
+        modes.grid(row=2, column=1, columnspan=3, sticky="w", **pad)
+        for text, value in (("Default branch", "default"), ("Latest release", "release"),
+                            ("Branch, tag or commit:", "ref")):
+            ttk.Radiobutton(modes, text=text, value=value, variable=self.mode_var,
+                            command=self._mode_changed).pack(side="left", padx=(0, 12))
+        self.ref_var = tk.StringVar()
+        self.ref_entry = ttk.Entry(modes, textvariable=self.ref_var, width=18, state="disabled")
+        self.ref_entry.pack(side="left")
+
+        # --- applications folder ---
+        loc = ttk.Frame(outer)
+        loc.pack(fill="x", pady=(10, 4))
+        ttk.Label(loc, text="Applications folder:").pack(side="left")
+        self.dir_var = tk.StringVar(value=str(self.apps_dir))
+        ttk.Label(loc, textvariable=self.dir_var, foreground="gray").pack(side="left", padx=6)
+        ttk.Button(loc, text="Open", command=self.on_open_apps_dir).pack(side="right")
+        ttk.Button(loc, text="Change…", command=self.on_change_dir).pack(side="right", padx=4)
+
+        # --- repository list ---
+        frame = ttk.LabelFrame(outer, text="Repositories", padding=8)
+        frame.pack(fill="both", expand=True)
+        cols = ("tracking", "installed", "latest", "status")
+        self.tree = ttk.Treeview(frame, columns=cols, selectmode="browse", height=12)
+        for col, text, width in (("#0", "Repository", 210), ("tracking", "Tracking", 110),
+                                 ("installed", "Installed", 200), ("latest", "On GitHub", 200),
+                                 ("status", "Status", 150)):
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, minwidth=60)
+        bold = font.nametofont("TkDefaultFont").copy()
+        bold.configure(weight="bold")
+        self.tree.tag_configure("update", foreground="#1a7f37", font=bold)
+        self.tree.tag_configure("problem", foreground="#b35900")
+        self.tree.tag_configure("idle", foreground="gray")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select())
+        self.tree.bind("<Double-1>", lambda _e: self.on_launch())
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        sb.pack(side="left", fill="y")
+        self.tree.configure(yscrollcommand=sb.set)
+
+        side = ttk.Frame(frame)
+        side.pack(side="left", fill="y", padx=(8, 0))
+        self.primary_btn = ttk.Button(side, text="Install", command=self.on_primary, width=18)
+        self.launch_btn = ttk.Button(side, text="Launch", command=self.on_launch, width=18)
+        self.folder_btn = ttk.Button(side, text="Open folder", command=self.on_open_app, width=18)
+        self.clean_btn = ttk.Button(side, text="Clean reinstall", command=self.on_clean, width=18)
+        self.remove_btn = ttk.Button(side, text="Remove…", command=self.on_remove, width=18)
+        for b in (self.primary_btn, self.launch_btn, self.folder_btn, self.clean_btn,
+                  self.remove_btn):
+            b.pack(fill="x", pady=2)
+        ttk.Separator(side).pack(fill="x", pady=8)
+        self.check_btn = ttk.Button(side, text="Check for updates", command=self.on_check, width=18)
+        self.check_btn.pack(fill="x", pady=2)
+        self.update_all_btn = ttk.Button(side, text="Update all", command=self.on_update_all,
+                                         width=18)
+        self.update_all_btn.pack(fill="x", pady=2)
+
+        # --- status bar ---
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x", pady=(8, 0))
+        bar.columnconfigure(0, weight=1)
+        self.status_var = tk.StringVar(value=self._token_note())
+        ttk.Label(bar, textvariable=self.status_var).grid(row=0, column=0, sticky="w")
+        self.progress = ttk.Progressbar(bar, mode="determinate", maximum=100, length=220)
+        self.progress.grid(row=0, column=1, padx=6)
+        self.cancel_btn = ttk.Button(bar, text="Cancel", command=self.cancel.set, state="disabled")
+        self.cancel_btn.grid(row=0, column=2)
+
+    def _token_note(self):
+        if ghcore.get_token():
+            return "Using your GITHUB_TOKEN (private repos allowed)."
+        return "Public repositories only (set GITHUB_TOKEN for private ones)."
+
+    def _mode_changed(self):
+        self.ref_entry.configure(state="normal" if self.mode_var.get() == "ref" else "disabled")
+
+    # ================= model =================
+
+    def _tracked(self):
+        return {r["repo"].lower(): r for r in self.cfg["repos"]}
+
+    def _scan(self):
+        """Installed apps by repo key, plus folders not made by ghInstaller.
+        Installed apps that aren't in the list yet are added to it."""
+        installed, unmanaged = {}, []
+        for path, meta in ghcore.installed_apps(self.apps_dir):
+            if meta and meta.get("repo"):
+                installed[meta["repo"].lower()] = (path, meta)
+            else:
+                unmanaged.append(path)
+        tracked = self._tracked()
+        added = False
+        for key, (_path, meta) in installed.items():
+            if key not in tracked:
+                mode = meta.get("mode", "default")
+                self.cfg["repos"].append({"repo": meta["repo"], "mode": mode,
+                                          "ref": meta.get("ref") if mode == "ref" else None})
+                added = True
+        if added:
+            save_config(self.cfg)
+        return installed, unmanaged
+
+    def _status(self, entry, meta, key):
+        """(status text, tag) for a tracked repo."""
+        if key in self.checking:
+            return "checking…", "idle"
+        latest = self.cfg["latest"].get(key)
+        if latest and latest.get("error"):
+            return ("⚠ Couldn't check" if meta else "⚠ Problem"), "problem"
+        if not meta:
+            return "Not installed", "idle"
+        outdated = ghcore.is_outdated(meta, latest, entry["mode"], entry.get("ref"))
+        if outdated:
+            return "⬆ Update available", "update"
+        if outdated is False:
+            return "✓ Up to date", ""
+        return "Not checked yet", "idle"
+
+    def refresh(self):
+        selected = self.tree.selection()
+        self.tree.delete(*self.tree.get_children())
+        self.rows = {}
+        installed, unmanaged = self._scan()
+        updates = 0
+        for entry in sorted(self.cfg["repos"], key=lambda r: r["repo"].lower()):
+            key = entry["repo"].lower()
+            path, meta = installed.get(key, (None, None))
+            tracking = entry.get("ref") or MODE_LABELS.get(entry["mode"], entry["mode"])
+            have = short_version(meta.get("ref"), meta.get("sha"), meta.get("date")) if meta else "—"
+            latest = self.cfg["latest"].get(key) or {}
+            if latest.get("error"):
+                remote = "?"
+            else:
+                remote = short_version(latest.get("ref"), latest.get("sha"), latest.get("date"))
+            status, tag = self._status(entry, meta, key)
+            updates += tag == "update"
+            iid = "repo:" + key
+            self.tree.insert("", "end", iid=iid, text=entry["repo"],
+                             values=(tracking, have, remote, status), tags=(tag,) if tag else ())
+            self.rows[iid] = {"key": key, "entry": entry, "path": path, "meta": meta}
+        for path in unmanaged:
+            iid = "dir:" + str(path)
+            self.tree.insert("", "end", iid=iid, text=path.name,
+                             values=("", "—", "", "Not from ghInstaller"), tags=("idle",))
+            self.rows[iid] = {"key": None, "entry": None, "path": path, "meta": None}
+        self.update_all_btn.configure(text=f"Update all ({updates})" if updates else "Update all")
+        self._updates = updates
+        for iid in selected:
+            if self.tree.exists(iid):
+                self.tree.selection_set(iid)
+        self._selection_changed()
+
+    def _row(self, quiet=False):
+        sel = self.tree.selection()
+        if not sel:
+            if not quiet:
+                messagebox.showinfo("ghInstaller", "Select a repository in the list first.")
+            return None
+        return self.rows.get(sel[0])
+
+    def _selection_changed(self):
+        row = self._row(quiet=True)
+        busy = self.busy
+        def state(ok):
+            return "normal" if ok and not busy else "disabled"
+        installed = bool(row and row["path"])
+        managed = bool(row and row["entry"])
+        self.primary_btn.configure(text="Update" if installed and managed else "Install",
+                                   state=state(managed))
+        self.launch_btn.configure(state=state(installed))
+        self.folder_btn.configure(state=state(installed))
+        self.clean_btn.configure(state=state(installed and managed))
+        self.remove_btn.configure(state=state(row is not None))
+        self.check_btn.configure(state=state(bool(self.cfg["repos"])))
+        self.update_all_btn.configure(state=state(getattr(self, "_updates", 0) > 0))
+        for b in (self.add_btn, self.add_install_btn):
+            b.configure(state=state(True))
+
+    def _on_select(self):
+        """When the user picks a different row, show why it couldn't be checked."""
+        self._selection_changed()
+        sel = self.tree.selection()
+        current = sel[0] if sel else None
+        if current == getattr(self, "_last_selected", None):
+            return            # same row re-selected by a list refresh
+        self._last_selected = current
+        row = self.rows.get(current) if current else None
+        if row and row["key"] and not self.busy:
+            err = (self.cfg["latest"].get(row["key"]) or {}).get("error")
+            if err:
+                self.status_var.set(err)
+
+    # ================= actions =================
+
+    def on_add(self, install):
+        if self.busy:
+            return
+        try:
+            owner, repo, ref_in_text = ghcore.parse_repo(self.repo_var.get())
+        except ghcore.InstallError as e:
+            messagebox.showerror("ghInstaller", str(e))
+            return
+        mode, ref = self.mode_var.get(), self.ref_var.get().strip() or None
+        if ref_in_text:          # a URL like .../tree/dev or owner/repo@v1.2 wins
+            mode, ref = "ref", ref_in_text
+        if mode == "ref" and not ref:
+            messagebox.showerror("ghInstaller", "Enter a branch, tag or commit to track.")
+            return
+        name = f"{owner}/{repo}"
+        key = name.lower()
+        clash = [r for r in self.cfg["repos"]
+                 if r["repo"].lower() != key and r["repo"].split("/")[1].lower() == repo.lower()]
+        if clash:
+            messagebox.showerror("ghInstaller", f"{clash[0]['repo']} is already in the list and "
+                                 f"would use the same '{repo}' folder. Remove it first.")
+            return
+        tracked = self._tracked()
+        entry = {"repo": name, "mode": mode, "ref": ref if mode == "ref" else None}
+        if key in tracked:
+            tracked[key].update(mode=entry["mode"], ref=entry["ref"])
+            entry = tracked[key]
+        else:
+            self.cfg["repos"].append(entry)
+        self.cfg["latest"].pop(key, None)
+        self._remember(name)
+        save_config(self.cfg)
+        self.repo_var.set("")
+        self.refresh()
+        self.tree.selection_set("repo:" + key)
+        self.tree.see("repo:" + key)
+        if install:
+            how = "update" if (self.apps_dir / repo).exists() else "fresh"
+            self._start_install([(entry, how)])
+        else:
+            self._start_check([entry])
+
+    def on_primary(self):
+        row = self._row()
+        if not row or not row["entry"] or self.busy:
+            return
+        self._start_install([(row["entry"], "update" if row["path"] else "fresh")])
+
+    def on_clean(self):
+        row = self._row()
+        if not row or not row["entry"] or not row["path"] or self.busy:
+            return
+        if messagebox.askyesno("Clean reinstall",
+                               f"Delete everything in '{row['path'].name}', including files you "
+                               "added, and reinstall?\n\nThis can't be undone.", icon="warning"):
+            self._start_install([(row["entry"], "clean")])
+
+    def on_update_all(self):
+        if self.busy:
+            return
+        jobs = []
+        installed, _ = self._scan()
+        for entry in self.cfg["repos"]:
+            key = entry["repo"].lower()
+            meta = installed.get(key, (None, None))[1]
+            if meta and self._status(entry, meta, key)[1] == "update":
+                jobs.append((entry, "update"))
+        if jobs:
+            self._start_install(jobs)
+
+    def on_check(self):
+        if not self.busy and self.cfg["repos"]:
+            self._start_check(list(self.cfg["repos"]))
+
+    def on_remove(self):
+        row = self._row()
+        if not row or self.busy:
+            return
+        name = row["entry"]["repo"] if row["entry"] else row["path"].name
+        if row["path"]:
+            ok = messagebox.askyesno(
+                "Remove", f"Remove {name} and delete its folder?\n\n{row['path']}\n\n"
+                "This deletes everything in it, including files you added, and can't be undone.",
+                icon="warning")
+            if not ok:
+                return
+            try:
+                ghcore.remove(row["path"])
+            except OSError as e:
+                messagebox.showerror("ghInstaller", f"Couldn't delete the folder: {e}\n\n"
+                                     "Close the app if it's running and try again.")
+                self.refresh()
+                return
+        if row["key"]:
+            self.cfg["repos"] = [r for r in self.cfg["repos"] if r["repo"].lower() != row["key"]]
+            self.cfg["latest"].pop(row["key"], None)
+            save_config(self.cfg)
+        self.status_var.set(f"Removed {name}.")
+        self.refresh()
+
+    def on_launch(self):
+        row = self._row()
+        if not row or not row["path"]:
+            return
+        path = row["path"]
+        script = ghcore.find_launcher(path)
+        if script is None:
+            if messagebox.askyesno("ghInstaller", "No launcher script was found in this app.\n\n"
+                                   "Open its folder instead?"):
+                ghcore.open_folder(path)
+            return
+        source = row["entry"]["repo"] if row["entry"] else path.name
+        if not messagebox.askyesno("Launch", f"Run {script.name} from {source}?\n\n"
+                                   "Only run software from sources you trust."):
+            return
+        try:
+            ghcore.launch(path)
+        except (ghcore.InstallError, OSError) as e:
+            messagebox.showerror("ghInstaller", str(e))
+
+    def on_open_app(self):
+        row = self._row()
+        if row and row["path"]:
+            ghcore.open_folder(row["path"])
+
+    def on_open_apps_dir(self):
+        self.apps_dir.mkdir(parents=True, exist_ok=True)
+        ghcore.open_folder(self.apps_dir)
+
+    def on_change_dir(self):
+        chosen = filedialog.askdirectory(initialdir=str(self.apps_dir.parent),
+                                         title="Choose the Applications folder")
+        if chosen:
+            self.apps_dir = Path(chosen)
+            self.dir_var.set(chosen)
+            self.cfg["apps_dir"] = chosen
+            save_config(self.cfg)
+            self.refresh()
+
+    def _remember(self, repo):
+        recent = [r for r in self.cfg["recent"] if r.lower() != repo.lower()]
+        self.cfg["recent"] = ([repo] + recent)[:MAX_RECENT]
+        self.repo_entry.configure(values=self.cfg["recent"])
+
+    # ================= background work =================
+
+    def _begin(self, cancellable):
+        self.busy = True
+        self.cancel.clear()
+        self.cancel_btn.configure(state="normal" if cancellable else "disabled")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start(12)
+        self._selection_changed()
+
+    def _start_check(self, entries):
+        self.checking = {e["repo"].lower() for e in entries}
+        self.refresh()
+        self._begin(cancellable=False)
+        self.status_var.set("Checking GitHub for new versions…")
+        installed, _ = self._scan()
+        jobs = []
+        for e in entries:
+            meta = installed.get(e["repo"].lower(), (None, None))[1]
+            branch = meta.get("ref") if (meta and e["mode"] == "default"
+                                         and meta.get("mode", "default") == "default") else None
+            jobs.append((e, branch))
+        token = ghcore.get_token()
+
+        def work():
+            for entry, branch in jobs:
+                owner, repo = entry["repo"].split("/", 1)
+                try:
+                    latest = ghcore.latest_version(owner, repo, entry["mode"], entry.get("ref"),
+                                                   branch=branch, token=token)
+                except ghcore.InstallError as e:
+                    latest = {"error": str(e)}
+                except Exception as e:
+                    latest = {"error": f"{type(e).__name__}: {e}"}
+                self.events.put(("latest", entry["repo"].lower(), latest))
+                if "rate limit" in latest.get("error", ""):
+                    break           # every further call would fail the same way
+            self.events.put(("checked", None))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _start_install(self, jobs):
+        """jobs: [(entry, how)] run one after another."""
+        self._begin(cancellable=True)
+
+        def work():
+            done, failed = [], []
+            for i, (entry, how) in enumerate(jobs, 1):
+                if self.cancel.is_set():
+                    break
+                owner, repo = entry["repo"].split("/", 1)
+                prefix = f"[{i}/{len(jobs)}] " if len(jobs) > 1 else ""
+                try:
+                    target = ghcore.install(
+                        owner, repo, self.apps_dir, mode=entry["mode"], ref=entry.get("ref"),
+                        how=how,
+                        progress=lambda d, t, p=prefix: self.events.put(("progress", p, d, t)),
+                        status=lambda m, p=prefix: self.events.put(("status", p + m)),
+                        cancel=self.cancel)
+                    meta = ghcore.read_meta(target) or {}
+                    self.events.put(("latest", entry["repo"].lower(),
+                                     {"ref": meta.get("ref"), "sha": meta.get("sha"),
+                                      "date": meta.get("date")}))
+                    done.append(entry["repo"])
+                except ghcore.Cancelled:
+                    break
+                except ghcore.InstallError as e:
+                    failed.append(f"{entry['repo']}: {e}")
+                except Exception as e:      # keep the UI alive on anything unexpected
+                    failed.append(f"{entry['repo']}: {type(e).__name__}: {e}")
+            self.events.put(("installed", done, failed, self.cancel.is_set()))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll(self):
+        try:
+            while True:
+                ev = self.events.get_nowait()
+                kind = ev[0]
+                if kind == "status":
+                    self.status_var.set(ev[1])
+                elif kind == "progress":
+                    prefix, done, total = ev[1], ev[2], ev[3]
+                    if total:
+                        if str(self.progress.cget("mode")) != "determinate":
+                            self.progress.stop()
+                            self.progress.configure(mode="determinate")
+                        self.progress["value"] = done * 100 / total
+                        self.status_var.set(f"{prefix}Downloading… {done / 1e6:.1f} of "
+                                            f"{total / 1e6:.1f} MB")
+                    else:
+                        self.status_var.set(f"{prefix}Downloading… {done / 1e6:.1f} MB")
+                elif kind == "latest":
+                    self.cfg["latest"][ev[1]] = ev[2]
+                    self.checking.discard(ev[1])
+                    self.refresh()          # show each result as it arrives
+                elif kind == "checked":
+                    self.checking = set()
+                    self.cfg["last_check"] = time.time()
+                    save_config(self.cfg)
+                    self._end()
+                    errors = sum(1 for v in self.cfg["latest"].values() if v.get("error"))
+                    note = f" ({errors} couldn't be checked)" if errors else ""
+                    self.status_var.set(
+                        f"{self._updates} update(s) available{note}." if self._updates
+                        else f"Everything is up to date{note}.")
+                elif kind == "installed":
+                    done, failed, cancelled = ev[1], ev[2], ev[3]
+                    save_config(self.cfg)
+                    self._end()
+                    if cancelled:
+                        self.status_var.set("Cancelled.")
+                    elif done:
+                        self.status_var.set("Installed/updated: " + ", ".join(done))
+                    if failed:
+                        self.status_var.set("Failed: " + "; ".join(failed))
+                        messagebox.showerror("ghInstaller", "\n\n".join(failed))
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def _end(self):
+        self.busy = False
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
+        self.progress["value"] = 0
+        self.cancel_btn.configure(state="disabled")
+        self.refresh()
+
+
+def main():
+    if sys.version_info < (3, 8):
+        print("ghInstaller needs Python 3.8 or newer.")
+        return 1
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("vista" if sys.platform == "win32" else "clam")
+    except tk.TclError:
+        pass
+    App(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

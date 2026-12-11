@@ -1,0 +1,25 @@
+@echo off
+rem Start ghInstaller with the first suitable Python (3.8+ with tkinter).
+setlocal
+cd /d "%~dp0"
+
+set "CHECK=import sys, tkinter; sys.exit(0 if sys.version_info >= (3, 8) else 1)"
+set "PY="
+for %%V in (3.12 3.13 3.11 3.10 3.14 3.9 3.8) do (
+    if not defined PY (
+        py -%%V -c "%CHECK%" >nul 2>nul && set "PY=py -%%V"
+    )
+)
+if not defined PY (
+    python -c "%CHECK%" >nul 2>nul && set "PY=python"
+)
+if not defined PY (
+    echo ghInstaller needs Python 3.8 or newer with tkinter, and none was found.
+    echo Install Python 3.12 from https://www.python.org/downloads/windows/
+    echo and tick "Add python.exe to PATH", then run this again.
+    pause
+    exit /b 1
+)
+
+%PY% ghinstaller.py %*
+if errorlevel 1 pause
