@@ -21,6 +21,19 @@ if not defined PY (
     exit /b 1
 )
 
-rem Run and exit on ONE line: cmd parses a whole line before running it, so this
+rem The windowless Python (pyw / pythonw) lets this console close while the app
+rem runs; errors then appear in a dialog and in ghinstaller.log. Batch files wait
+rem for GUI programs, so its exit code can be tested like the console one.
+set "PYW="
+if "%PY:~0,3%"=="py " (
+    pyw %PY:~3% -c "%CHECK%" >nul 2>nul && set "PYW=pyw %PY:~3%"
+) else (
+    pythonw -c "%CHECK%" >nul 2>nul && set "PYW=pythonw"
+)
+rem "ghInstaller.bat --console" keeps the console (useful for troubleshooting).
+if /i "%~1"=="--console" set "PYW="
+
+rem Each launch is ONE line: cmd parses a whole line before running it, so this
 rem stays safe even if ghInstaller updates this .bat file while it is running.
-(%PY% ghinstaller.py %* || pause) & exit /b
+if defined PYW (start "" %PYW% ghinstaller.py & exit /b)
+(%PY% ghinstaller.py || pause) & exit /b

@@ -11,7 +11,9 @@ include). There is nothing to `pip install`.
 
 1. On GitHub, click **Code → Download ZIP** for this repository and unzip it.
 2. Start it:
-   - **Windows:** double-click `ghInstaller.bat`.
+   - **Windows:** double-click `ghInstaller.bat`. A console window flashes
+     briefly and closes; the app runs without one. To keep the console for
+     troubleshooting, run `ghInstaller.bat --console` from a command prompt.
    - **macOS/Linux:** double-click `ghInstaller.command`, or run
      `python3 ghinstaller.py`.
 
@@ -117,3 +119,4 @@ refused.
 | `ghinstaller.py` | The tkinter window |
 | `ghcore.py` | GitHub lookup, download, safe unzip, install/update/remove, launching (no UI; usable from other scripts) |
 | `ghInstaller.bat` / `ghInstaller.command` | Launchers that find a suitable Python |
+| `ghinstaller.log` | Created only if something goes wrong: details of unexpected errors (also shown in a dialog) |

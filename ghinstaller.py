@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
@@ -698,16 +699,49 @@ class App:
         self.refresh()
 
 
+LOG = HERE / "ghinstaller.log"
+
+
+def _report_error(exc_type, exc, tb, root=None):
+    """Log an unexpected error and show it in a dialog.
+
+    When started windowless (pythonw on Windows) there is no console, so
+    without this an error would vanish silently.
+    """
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    try:
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:
+        pass
+    if sys.stderr is not None:
+        sys.stderr.write(text)
+    try:
+        messagebox.showerror(
+            "ghInstaller error",
+            f"Something went wrong:\n\n{exc}\n\nDetails were saved to {LOG}",
+            parent=root)
+    except Exception:
+        pass
+
+
 def main():
     if sys.version_info < (3, 8):
         print("ghInstaller needs Python 3.8 or newer.")
         return 1
     root = tk.Tk()
+    root.report_callback_exception = (
+        lambda et, e, tb: _report_error(et, e, tb, root))
     try:
         ttk.Style().theme_use("vista" if sys.platform == "win32" else "clam")
     except tk.TclError:
         pass
-    App(root)
+    try:
+        App(root)
+    except Exception:
+        _report_error(*sys.exc_info(), root)
+        root.destroy()
+        return 1
     root.mainloop()
     return 0
 
