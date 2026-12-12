@@ -28,7 +28,7 @@ AUTO_CHECK_SECONDS = 30 * 60      # check GitHub on startup at most this often
 # The GitHub repo ghInstaller itself is published from, used for self-update.
 # Fill this in before publishing (e.g. "your-org/ghInstaller"); users can also
 # set it from the app, which saves it as "self_repo" in ghinstaller.json.
-SELF_REPO = ""
+SELF_REPO = "mchenry/ghInstaller"
 SELF_KEY = "__self__"             # key for ghInstaller's own row and check results
 SELF_IID = "self"
 
