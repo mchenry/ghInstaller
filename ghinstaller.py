@@ -65,21 +65,31 @@ def short_version(ref, sha=None, date=None):
 
 
 class LaunchDialog:
-    """Confirm a launch and let the user give parameters for the app's script."""
+    """Confirm a launch and let the user give parameters for the app's script.
 
-    def __init__(self, parent, script_name, source, args):
+    With edit_only=True it just edits the app's saved parameters (no launch).
+    """
+
+    def __init__(self, parent, script_name, source, args, edit_only=False):
         self.result = None
+        self.edit_only = edit_only
         win = self.win = tk.Toplevel(parent)
-        win.title("Launch")
+        win.title("Parameters" if edit_only else "Launch")
         win.transient(parent)
         win.resizable(True, False)
         body = ttk.Frame(win, padding=12)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
-        ttk.Label(body, text=f"Run {script_name} from {source}?").grid(
-            row=0, column=0, sticky="w")
-        ttk.Label(body, text="Only run software from sources you trust.",
-                  foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
+        if edit_only:
+            ttk.Label(body, text=f"Parameters for {source}").grid(row=0, column=0, sticky="w")
+            ttk.Label(body, text=f"Passed to {script_name or 'its start script'} each time "
+                      "you launch it. Leave empty for none.",
+                      foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
+        else:
+            ttk.Label(body, text=f"Run {script_name} from {source}?").grid(
+                row=0, column=0, sticky="w")
+            ttk.Label(body, text="Only run software from sources you trust.",
+                      foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
         ttk.Label(body, text="Parameters (optional):").grid(row=2, column=0, sticky="w")
         self.args_var = tk.StringVar(value=args)
         entry = ttk.Entry(body, textvariable=self.args_var, width=56)
@@ -88,13 +98,15 @@ class LaunchDialog:
                 else 'e.g.  --port 8080 "My Files/data.csv"')
         ttk.Label(body, text=hint, foreground="gray").grid(row=4, column=0, sticky="w")
         self.remember_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(body, text="Remember these parameters for this app",
-                        variable=self.remember_var).grid(row=5, column=0, sticky="w",
-                                                         pady=(8, 0))
+        if not edit_only:
+            ttk.Checkbutton(body, text="Remember these parameters for this app",
+                            variable=self.remember_var).grid(row=5, column=0, sticky="w",
+                                                             pady=(8, 0))
         buttons = ttk.Frame(body)
         buttons.grid(row=6, column=0, sticky="e", pady=(12, 0))
         ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right")
-        ttk.Button(buttons, text="Launch", command=self._ok, default="active").pack(
+        ttk.Button(buttons, text="Save" if edit_only else "Launch", command=self._ok,
+                   default="active").pack(
             side="right", padx=(0, 6))
         win.bind("<Return>", lambda _e: self._ok())
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -209,11 +221,12 @@ class App:
         side.pack(side="left", fill="y", padx=(8, 0))
         self.primary_btn = ttk.Button(side, text="Install", command=self.on_primary, width=18)
         self.launch_btn = ttk.Button(side, text="Launch", command=self.on_launch, width=18)
+        self.params_btn = ttk.Button(side, text="Parameters…", command=self.on_params, width=18)
         self.folder_btn = ttk.Button(side, text="Open folder", command=self.on_open_app, width=18)
         self.clean_btn = ttk.Button(side, text="Clean reinstall", command=self.on_clean, width=18)
         self.remove_btn = ttk.Button(side, text="Remove…", command=self.on_remove, width=18)
-        for b in (self.primary_btn, self.launch_btn, self.folder_btn, self.clean_btn,
-                  self.remove_btn):
+        for b in (self.primary_btn, self.launch_btn, self.params_btn, self.folder_btn,
+                  self.clean_btn, self.remove_btn):
             b.pack(fill="x", pady=2)
         ttk.Separator(side).pack(fill="x", pady=8)
         self.check_btn = ttk.Button(side, text="Check for updates", command=self.on_check, width=18)
@@ -370,6 +383,7 @@ class App:
             self.primary_btn.configure(text="Update" if installed and managed else "Install",
                                        state=state(managed))
         self.launch_btn.configure(state=state(installed and not is_self))
+        self.params_btn.configure(state=state((installed or managed) and not is_self))
         self.folder_btn.configure(state=state(installed))
         self.clean_btn.configure(state=state(installed and managed and not is_self))
         self.remove_btn.configure(state=state(row is not None and not is_self))
@@ -391,6 +405,11 @@ class App:
             err = (self.cfg["latest"].get(row["key"]) or {}).get("error")
             if err:
                 self.status_var.set(err)
+                return
+        if row and not row.get("self") and not self.busy:
+            args = self.cfg["params"].get(self._params_key(row))
+            if args:
+                self.status_var.set(f"Launch parameters: {args}")
 
     # ================= actions =================
 
@@ -580,7 +599,7 @@ class App:
                 ghcore.open_folder(path)
             return
         source = row["entry"]["repo"] if row["entry"] else path.name
-        pkey = row["key"] or "dir:" + path.name.lower()
+        pkey = self._params_key(row)
         saved = self.cfg["params"].get(pkey, "")
         result = LaunchDialog(self.root, script.name, source, saved).result
         if result is None:
@@ -599,6 +618,31 @@ class App:
             return
         shown = f" {args}" if args else ""
         self.status_var.set(f"Started {script.name}{shown}")
+
+    @staticmethod
+    def _params_key(row):
+        return row["key"] or "dir:" + row["path"].name.lower()
+
+    def on_params(self):
+        row = self._row()
+        if not row or row.get("self") or not (row["path"] or row["entry"]):
+            return
+        pkey = self._params_key(row)
+        saved = self.cfg["params"].get(pkey, "")
+        script = ghcore.find_launcher(row["path"]) if row["path"] else None
+        source = row["entry"]["repo"] if row["entry"] else row["path"].name
+        result = LaunchDialog(self.root, script.name if script else None, source, saved,
+                              edit_only=True).result
+        if result is None:
+            return
+        args = result[0]
+        if args:
+            self.cfg["params"][pkey] = args
+            self.status_var.set(f"Saved launch parameters for {source}: {args}")
+        else:
+            self.cfg["params"].pop(pkey, None)
+            self.status_var.set(f"Cleared launch parameters for {source}.")
+        save_config(self.cfg)
 
     def on_open_app(self):
         row = self._row()

@@ -59,6 +59,7 @@ click **Check for updates**. Each check uses one GitHub API call per repo.
 |---|---|
 | Install / Update | Downloads the tracked version. Update overwrites the app's files but **keeps anything you added** (downloaded models, settings, `.venv`). Files deleted upstream stay until a clean reinstall |
 | Launch (or double-click) | Runs the app's start script in a new window: `<AppName>.bat`, then `start`, `run` or `launch` (`.command`/`.sh` on macOS/Linux). You can type parameters to pass to it; they're remembered per app |
+| Parameters… | Sets the parameters saved for the selected app, without launching it. They're filled in when you Launch, and shown in the status bar when you select the app |
 | Open folder | Opens the app's folder |
 | Clean reinstall | Deletes the folder and installs from scratch |
 | Remove… | Takes the repo off the list and deletes its folder |
@@ -78,7 +79,8 @@ use **Change…** to pick another location.
 you type there is added after the start script's name, as if you had typed
 `start.bat --port 8080` yourself. Leave **Remember these parameters** ticked
 to have them filled in next time for that app; clear the box (with Remember
-ticked) to forget them.
+ticked) to forget them. You can also set them ahead of time with the
+**Parameters…** button, even before the app is installed.
 
 - **Windows:** written the way you would in a command prompt. Put paths with
   spaces in double quotes: `--input "C:\My Files\data.csv"`.
