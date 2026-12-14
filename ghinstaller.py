@@ -64,49 +64,32 @@ def short_version(ref, sha=None, date=None):
     return text
 
 
-class LaunchDialog:
-    """Confirm a launch and let the user give parameters for the app's script.
+class ParamsDialog:
+    """Edit the parameters saved for an app; Launch passes them to its start script."""
 
-    With edit_only=True it just edits the app's saved parameters (no launch).
-    """
-
-    def __init__(self, parent, script_name, source, args, edit_only=False):
+    def __init__(self, parent, script_name, source, args):
         self.result = None
-        self.edit_only = edit_only
         win = self.win = tk.Toplevel(parent)
-        win.title("Parameters" if edit_only else "Launch")
+        win.title("Parameters")
         win.transient(parent)
         win.resizable(True, False)
         body = ttk.Frame(win, padding=12)
         body.pack(fill="both", expand=True)
         body.columnconfigure(0, weight=1)
-        if edit_only:
-            ttk.Label(body, text=f"Parameters for {source}").grid(row=0, column=0, sticky="w")
-            ttk.Label(body, text=f"Passed to {script_name or 'its start script'} each time "
-                      "you launch it. Leave empty for none.",
-                      foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
-        else:
-            ttk.Label(body, text=f"Run {script_name} from {source}?").grid(
-                row=0, column=0, sticky="w")
-            ttk.Label(body, text="Only run software from sources you trust.",
-                      foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
-        ttk.Label(body, text="Parameters (optional):").grid(row=2, column=0, sticky="w")
+        ttk.Label(body, text=f"Parameters for {source}").grid(row=0, column=0, sticky="w")
+        ttk.Label(body, text=f"Passed to {script_name or 'its start script'} each time "
+                  "you launch it. Leave empty for none.",
+                  foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
         self.args_var = tk.StringVar(value=args)
         entry = ttk.Entry(body, textvariable=self.args_var, width=56)
-        entry.grid(row=3, column=0, sticky="we", pady=(2, 2))
+        entry.grid(row=2, column=0, sticky="we", pady=(2, 2))
         hint = ('e.g.  --port 8080 "C:\\My Files\\data.csv"' if sys.platform == "win32"
                 else 'e.g.  --port 8080 "My Files/data.csv"')
-        ttk.Label(body, text=hint, foreground="gray").grid(row=4, column=0, sticky="w")
-        self.remember_var = tk.BooleanVar(value=True)
-        if not edit_only:
-            ttk.Checkbutton(body, text="Remember these parameters for this app",
-                            variable=self.remember_var).grid(row=5, column=0, sticky="w",
-                                                             pady=(8, 0))
+        ttk.Label(body, text=hint, foreground="gray").grid(row=3, column=0, sticky="w")
         buttons = ttk.Frame(body)
-        buttons.grid(row=6, column=0, sticky="e", pady=(12, 0))
+        buttons.grid(row=4, column=0, sticky="e", pady=(12, 0))
         ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right")
-        ttk.Button(buttons, text="Save" if edit_only else "Launch", command=self._ok,
-                   default="active").pack(
+        ttk.Button(buttons, text="Save", command=self._ok, default="active").pack(
             side="right", padx=(0, 6))
         win.bind("<Return>", lambda _e: self._ok())
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -126,7 +109,7 @@ class LaunchDialog:
         except ghcore.InstallError as e:
             messagebox.showerror("Parameters", str(e), parent=self.win)
             return
-        self.result = (args, self.remember_var.get())
+        self.result = args
         self.win.destroy()
 
 
@@ -600,17 +583,11 @@ class App:
             return
         source = row["entry"]["repo"] if row["entry"] else path.name
         pkey = self._params_key(row)
-        saved = self.cfg["params"].get(pkey, "")
-        result = LaunchDialog(self.root, script.name, source, saved).result
-        if result is None:
+        args = self.cfg["params"].get(pkey, "")
+        with_args = f"\n\nParameters: {args}" if args else ""
+        if not messagebox.askyesno("Launch", f"Run {script.name} from {source}?{with_args}"
+                                   "\n\nOnly run software from sources you trust."):
             return
-        args, remember = result
-        if remember and args != saved:
-            if args:
-                self.cfg["params"][pkey] = args
-            else:
-                self.cfg["params"].pop(pkey, None)
-            save_config(self.cfg)
         try:
             ghcore.launch(path, args)
         except (ghcore.InstallError, OSError) as e:
@@ -631,11 +608,10 @@ class App:
         saved = self.cfg["params"].get(pkey, "")
         script = ghcore.find_launcher(row["path"]) if row["path"] else None
         source = row["entry"]["repo"] if row["entry"] else row["path"].name
-        result = LaunchDialog(self.root, script.name if script else None, source, saved,
-                              edit_only=True).result
-        if result is None:
+        args = ParamsDialog(self.root, script.name if script else None, source,
+                            saved).result
+        if args is None:
             return
-        args = result[0]
         if args:
             self.cfg["params"][pkey] = args
             self.status_var.set(f"Saved launch parameters for {source}: {args}")
