@@ -58,7 +58,7 @@ click **Check for updates**. Each check uses one GitHub API call per repo.
 | Button | What it does |
 |---|---|
 | Install / Update | Downloads the tracked version. Update overwrites the app's files but **keeps anything you added** (downloaded models, settings, `.venv`). Files deleted upstream stay until a clean reinstall |
-| Launch (or double-click) | Runs the app's start script in a new window: `<AppName>.bat`, then `start`, `run` or `launch` (`.command`/`.sh` on macOS/Linux) |
+| Launch (or double-click) | Runs the app's start script in a new window: `<AppName>.bat`, then `start`, `run` or `launch` (`.command`/`.sh` on macOS/Linux). You can type parameters to pass to it; they're remembered per app |
 | Open folder | Opens the app's folder |
 | Clean reinstall | Deletes the folder and installs from scratch |
 | Remove… | Takes the repo off the list and deletes its folder |
@@ -71,6 +71,19 @@ version, commit, date). The list, last check results and settings are saved in
 
 The Applications folder defaults to `Applications/` next to `ghinstaller.py`;
 use **Change…** to pick another location.
+
+## Launch parameters
+
+**Launch** asks before running anything, and has a **Parameters** box. Whatever
+you type there is added after the start script's name, as if you had typed
+`start.bat --port 8080` yourself. Leave **Remember these parameters** ticked
+to have them filled in next time for that app; clear the box (with Remember
+ticked) to forget them.
+
+- **Windows:** written the way you would in a command prompt. Put paths with
+  spaces in double quotes: `--input "C:\My Files\data.csv"`.
+- **macOS/Linux:** shell-style quoting, `"..."` or `'...'`, but nothing is
+  expanded: `~`, `$HOME` and `*` are passed as typed, so give full paths.
 
 ## Updating ghInstaller itself
 

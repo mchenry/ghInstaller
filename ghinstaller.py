@@ -44,6 +44,7 @@ def load_config():
     cfg.setdefault("repos", [])       # [{repo, mode, ref}]
     cfg.setdefault("latest", {})      # repo key -> {ref, sha, date} or {error}
     cfg.setdefault("recent", [])
+    cfg.setdefault("params", {})      # app key -> launch parameters string
     return cfg
 
 
@@ -61,6 +62,60 @@ def short_version(ref, sha=None, date=None):
     if date:
         text += f" ({date})"
     return text
+
+
+class LaunchDialog:
+    """Confirm a launch and let the user give parameters for the app's script."""
+
+    def __init__(self, parent, script_name, source, args):
+        self.result = None
+        win = self.win = tk.Toplevel(parent)
+        win.title("Launch")
+        win.transient(parent)
+        win.resizable(True, False)
+        body = ttk.Frame(win, padding=12)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(0, weight=1)
+        ttk.Label(body, text=f"Run {script_name} from {source}?").grid(
+            row=0, column=0, sticky="w")
+        ttk.Label(body, text="Only run software from sources you trust.",
+                  foreground="gray").grid(row=1, column=0, sticky="w", pady=(0, 10))
+        ttk.Label(body, text="Parameters (optional):").grid(row=2, column=0, sticky="w")
+        self.args_var = tk.StringVar(value=args)
+        entry = ttk.Entry(body, textvariable=self.args_var, width=56)
+        entry.grid(row=3, column=0, sticky="we", pady=(2, 2))
+        hint = ('e.g.  --port 8080 "C:\\My Files\\data.csv"' if sys.platform == "win32"
+                else 'e.g.  --port 8080 "My Files/data.csv"')
+        ttk.Label(body, text=hint, foreground="gray").grid(row=4, column=0, sticky="w")
+        self.remember_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(body, text="Remember these parameters for this app",
+                        variable=self.remember_var).grid(row=5, column=0, sticky="w",
+                                                         pady=(8, 0))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=6, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(buttons, text="Launch", command=self._ok, default="active").pack(
+            side="right", padx=(0, 6))
+        win.bind("<Return>", lambda _e: self._ok())
+        win.bind("<Escape>", lambda _e: win.destroy())
+        entry.focus_set()
+        entry.icursor("end")
+        win.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - win.winfo_width()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_height()) // 3
+        win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        win.grab_set()
+        parent.wait_window(win)
+
+    def _ok(self):
+        args = self.args_var.get().strip()
+        try:
+            ghcore.split_args(args)
+        except ghcore.InstallError as e:
+            messagebox.showerror("Parameters", str(e), parent=self.win)
+            return
+        self.result = (args, self.remember_var.get())
+        self.win.destroy()
 
 
 class App:
@@ -504,6 +559,7 @@ class App:
         if row["key"]:
             self.cfg["repos"] = [r for r in self.cfg["repos"] if r["repo"].lower() != row["key"]]
             self.cfg["latest"].pop(row["key"], None)
+            self.cfg["params"].pop(row["key"], None)
             save_config(self.cfg)
         self.status_var.set(f"Removed {name}.")
         self.refresh()
@@ -524,13 +580,25 @@ class App:
                 ghcore.open_folder(path)
             return
         source = row["entry"]["repo"] if row["entry"] else path.name
-        if not messagebox.askyesno("Launch", f"Run {script.name} from {source}?\n\n"
-                                   "Only run software from sources you trust."):
+        pkey = row["key"] or "dir:" + path.name.lower()
+        saved = self.cfg["params"].get(pkey, "")
+        result = LaunchDialog(self.root, script.name, source, saved).result
+        if result is None:
             return
+        args, remember = result
+        if remember and args != saved:
+            if args:
+                self.cfg["params"][pkey] = args
+            else:
+                self.cfg["params"].pop(pkey, None)
+            save_config(self.cfg)
         try:
-            ghcore.launch(path)
+            ghcore.launch(path, args)
         except (ghcore.InstallError, OSError) as e:
             messagebox.showerror("ghInstaller", str(e))
+            return
+        shown = f" {args}" if args else ""
+        self.status_var.set(f"Started {script.name}{shown}")
 
     def on_open_app(self):
         row = self._row()

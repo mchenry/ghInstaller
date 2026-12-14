@@ -10,6 +10,7 @@ import filecmp
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -334,22 +335,58 @@ def find_launcher(app_dir):
     return None
 
 
-def launch(app_dir):
+def split_args(args):
+    """Check a parameter string the way it will be used; returns a list (POSIX) or
+    the string itself (Windows, where cmd parses it). Raises InstallError."""
+    args = (args or "").strip()
+    if os.name == "nt":
+        if "\n" in args or "\r" in args:
+            raise InstallError("Parameters must be on one line.")
+        return args
+    try:
+        return shlex.split(args)
+    except ValueError as e:
+        raise InstallError(f"Couldn't read the parameters: {e} (check the quotes).")
+
+
+def launch(app_dir, args=""):
+    """Run the app's launcher script in a new terminal window.
+
+    args is one string of parameters, written as you would type them after the
+    script's name: cmd syntax on Windows, shell-style quoting on macOS/Linux.
+    """
     script = find_launcher(app_dir)
     if script is None:
         raise InstallError("No launcher found (looked for <AppName>, start, run or launch "
                            "scripts). Open the folder instead.")
     cwd = str(Path(app_dir))
+    parsed = split_args(args)
     if os.name == "nt":
-        subprocess.Popen(["cmd", "/c", str(script)], cwd=cwd,
-                         creationflags=subprocess.CREATE_NEW_CONSOLE)
-    elif sys.platform == "darwin":
-        script.chmod(script.stat().st_mode | 0o755)
-        subprocess.Popen(["open", "-a", "Terminal", str(script)], cwd=cwd)
+        # /s: strip only the outer quotes, so a quoted script path and quoted
+        # parameters both survive.
+        line = f'cmd /s /c ""{script}"{" " + parsed if parsed else ""}"'
+        subprocess.Popen(line, cwd=cwd, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        return script
+    script.chmod(script.stat().st_mode | 0o755)
+    target = script
+    if parsed:
+        # Terminal can't pass parameters to a script it opens, so open a small
+        # one-off wrapper that runs the real script with them (and deletes itself).
+        fd, wrapper = tempfile.mkstemp(prefix="ghinstaller-launch-",
+                                       suffix=".command" if sys.platform == "darwin" else ".sh")
+        with os.fdopen(fd, "w") as f:
+            f.write("#!/bin/bash\n"
+                    'rm -f "$0"\n'
+                    f"cd {shlex.quote(cwd)} || exit 1\n"
+                    f"exec {shlex.quote(str(script))} "
+                    + " ".join(shlex.quote(a) for a in parsed) + "\n")
+        os.chmod(wrapper, 0o700)
+        target = Path(wrapper)
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", "-a", "Terminal", str(target)], cwd=cwd)
     else:
-        script.chmod(script.stat().st_mode | 0o755)
         term = shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")
-        cmd = [term, "-e", str(script)] if term else ["bash", str(script)]
+        cmd = [term, "-e", str(target)] if term else ["bash", str(target)]
         subprocess.Popen(cmd, cwd=cwd)
     return script
 
